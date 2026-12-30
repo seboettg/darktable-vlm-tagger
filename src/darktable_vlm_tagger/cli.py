@@ -8,13 +8,30 @@ from pathlib import Path
 from . import batch, config, darktable_db, image_source, pairing, vocab
 
 
+def _date_period(text: str):
+    try:
+        return darktable_db.parse_date_period(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _image_filter(args: argparse.Namespace) -> darktable_db.ImageFilter:
+    taken_from, taken_before = args.date or (None, None)
+    return darktable_db.ImageFilter(
+        min_rating=args.rating if args.rating is not None else args.min_rating,
+        max_rating=args.rating,
+        taken_from=taken_from,
+        taken_before=taken_before,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="dt-vlm-tag",
         description="Tag, title and describe darktable photographs with a local "
                      "vision-language model.",
     )
-    source = ap.add_mutually_exclusive_group(required=True)
+    source = ap.add_mutually_exclusive_group()
     source.add_argument("--folder", type=Path,
                          help="a darktable film roll (folder) to process")
     source.add_argument("--file", type=Path,
@@ -22,6 +39,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     source.add_argument("--image-id", type=int,
                          help="darktable image id to process (used by the Lua/UI "
                               "integration to address a specific duplicate/version)")
+
+    filters = ap.add_argument_group(
+        "filters",
+        "Narrow --folder by darktable metadata. Without --folder they select "
+        "from the whole library. All given filters must match.")
+    rating = filters.add_mutually_exclusive_group()
+    rating.add_argument("--rating", type=int, choices=range(6), metavar="N",
+                         help="exactly N stars (0-5); rejected images never match")
+    rating.add_argument("--min-rating", type=int, choices=range(6), metavar="N",
+                         help="at least N stars (0-5); rejected images never match")
+    filters.add_argument("--date", type=_date_period, metavar="YYYY[-MM[-DD]]",
+                          help="captured in this year, month or on this day")
 
     ap.add_argument("--source-file", type=Path,
                      help="use this already-rendered image file directly instead of "
@@ -46,7 +75,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--force", action="store_true",
                      help="reprocess images that already carry the tagger's marker tag")
     ap.add_argument("--pair-raw-jpeg", action="store_true",
-                     help="--folder only: when darktable has grouped a frame as a "
+                     help="--folder/filter runs: when darktable has grouped a frame as a "
                           "single RAW + single JPEG with matching names, render and "
                           "run the model once and copy the identical tags/title/"
                           "description to both. Which file is rendered is set by "
@@ -75,7 +104,16 @@ def _load_existing_results(out_path: Path) -> dict:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    filters = _image_filter(args)
+    single = args.file is not None or args.image_id is not None
+    if single and filters.active:
+        parser.error("--rating/--min-rating/--date cannot be combined with "
+                     "--file or --image-id")
+    if not single and args.folder is None and not filters.active:
+        parser.error("one of --folder, --file, --image-id or a filter "
+                     "(--rating, --min-rating, --date) is required")
 
     cfg = config.load_config(
         config_dir=args.config_dir or config.DEFAULT_CONFIG_DIR,
@@ -103,19 +141,23 @@ def main(argv: list[str] | None = None) -> int:
         print("--recursive only applies to --folder; ignoring it.",
               file=sys.stderr)
 
-    if args.folder:
-        records = darktable_db.images_in_folder(library_dir, args.folder,
-                                                 recursive=recursive)
+    if not single:
+        records = darktable_db.find_images(library_dir, args.folder,
+                                            recursive=recursive, filters=filters)
         if not records:
-            where = "in or below" if recursive else "for"
-            print(f"No images found {where} {args.folder} in {library_dir} - "
-                  f"has this folder been imported into this darktable library?",
-                  file=sys.stderr)
+            if args.folder is None:
+                what = "No images match the filters"
+            else:
+                where = "in or below" if recursive else "for"
+                what = f"No images found {where} {args.folder}"
+            hint = ("" if filters.active else
+                    " - has this folder been imported into this darktable library?")
+            print(f"{what} in {library_dir}{hint}", file=sys.stderr)
             return 1
-        if recursive:
+        if recursive or filters.active:
             rolls = len({r.path.parent for r in records})
-            print(f"{len(records)} images in {rolls} film roll(s) "
-                  f"below {args.folder.resolve()}")
+            scope = f" below {args.folder.resolve()}" if recursive else ""
+            print(f"{len(records)} images in {rolls} film roll(s){scope}")
     elif args.file:
         records = [darktable_db.image_for_file(library_dir, args.file)]
     else:
@@ -126,9 +168,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         records = [record]
 
-    pair = bool(args.pair_raw_jpeg and args.folder)
-    if args.pair_raw_jpeg and not args.folder:
-        print("--pair-raw-jpeg only applies to --folder; ignoring it.",
+    pair = bool(args.pair_raw_jpeg and not single)
+    if args.pair_raw_jpeg and single:
+        print("--pair-raw-jpeg does not apply to a single image; ignoring it.",
               file=sys.stderr)
     if pair and cfg.pair_render_source not in config.PAIR_RENDER_SOURCES:
         print(f"config.toml [pairing] render_source must be one of "
@@ -150,7 +192,12 @@ def main(argv: list[str] | None = None) -> int:
     root = args.folder.resolve() if recursive else None
 
     def display_name(rec: darktable_db.ImageRecord) -> str:
-        return str(rec.path.relative_to(root)) if root else rec.path.name
+        if root:
+            return str(rec.path.relative_to(root))
+        # A library-wide run has no common root, so only the full path says
+        # which film roll an image is in.
+        library_wide = not single and args.folder is None
+        return str(rec.path) if library_wide else rec.path.name
 
     total = len(units)
     exit_code = 0

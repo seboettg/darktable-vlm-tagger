@@ -150,6 +150,12 @@ dt-vlm-tag --folder ~/Pictures/darktable/roll --mode sidecar
 
 # Every film roll below a folder, in one run
 dt-vlm-tag --folder ~/Pictures/darktable --recursive --mode sidecar
+
+# All 5-star photographs, across every film roll
+dt-vlm-tag --rating 5 --mode sidecar
+
+# Everything captured in July 2026
+dt-vlm-tag --date 2026-07 --mode sidecar
 ```
 
 `--folder` processes every image darktable has imported from that exact
@@ -161,6 +167,25 @@ falls back to a direct render instead of using the thumbnail cache.
 **`--mode sidecar` refuses to run while darktable is open.** Close it first;
 otherwise a running darktable can both lock out the fallback render and race
 the sidecar write against darktable's own database.
+
+### Filtering by rating and capture date
+
+| Option | Selects |
+| --- | --- |
+| `--rating 5` | exactly 5 stars (`0` = unrated) |
+| `--min-rating 4` | 4 stars or more |
+| `--date 2026` | captured in 2026 |
+| `--date 2026-07` | captured in July 2026 |
+| `--date 2026-07-15` | captured on 15 July 2026 |
+
+Without `--folder`, filters select from the whole darktable library; with
+`--folder` (and optionally `--recursive`) they narrow that selection. All
+given filters must match, e.g. `--min-rating 4 --date 2026-07`. They cannot
+be combined with `--file` or `--image-id`.
+
+Rating and capture time are read from darktable's library, per image and per
+duplicate. Rejected images never match a rating filter, but are included by
+`--date` alone. Images without a capture time never match `--date`.
 
 ### Resuming and re-running
 
@@ -190,7 +215,7 @@ Shooting RAW+JPEG leaves darktable with two images per frame. By default the
 tool renders and runs the model on both, doubling the work and sometimes
 returning slightly different tags for the same picture.
 
-`--pair-raw-jpeg` (`--folder` mode only) detects those pairs and processes
+`--pair-raw-jpeg` (`--folder` and filter runs) detects those pairs and processes
 each one **once**. The rule is deliberately strict and mechanical — no
 guessing from edit history:
 
@@ -199,6 +224,9 @@ guessing from edit history:
   automatically for RAW+JPEG on import);
 - the group is exactly one RAW plus one JPEG;
 - their filenames match apart from the extension.
+
+Filters apply before pairing: if only one file of a shot matches (say, only
+the RAW has stars), just that file is tagged.
 
 Anything that doesn't fit — a lone RAW, a burst of JPEGs, a manually grouped
 bracket or panorama set, a group of three or more — is tagged individually,

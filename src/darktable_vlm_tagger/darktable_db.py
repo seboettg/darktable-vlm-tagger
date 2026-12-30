@@ -8,9 +8,50 @@ output goes through sidecar.py instead.
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 DEFAULT_LIBRARY_DIR = Path.home() / ".config" / "darktable"
+
+# darktable packs star rating and reject state into images.flags.
+_RATING_MASK = 0x7
+_REJECTED_FLAG = 0x8
+
+
+@dataclass(frozen=True)
+class ImageFilter:
+    """Criteria narrowing find_images(); None means "don't care"."""
+
+    min_rating: int | None = None  # stars, 0-5
+    max_rating: int | None = None
+    taken_from: date | None = None  # capture day, inclusive
+    taken_before: date | None = None  # capture day, exclusive
+
+    @property
+    def active(self) -> bool:
+        return self != ImageFilter()
+
+
+def parse_date_period(text: str) -> tuple[date, date]:
+    """`YYYY`, `YYYY-MM` or `YYYY-MM-DD` as (first day, day after the last)."""
+    for fmt in ("%Y", "%Y-%m", "%Y-%m-%d"):
+        try:
+            start = datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+        if fmt == "%Y":
+            return start, date(start.year + 1, 1, 1)
+        if fmt == "%Y-%m":
+            # day 1 + 31 days always lands in the following month
+            return start, (start + timedelta(days=31)).replace(day=1)
+        return start, start + timedelta(days=1)
+    raise ValueError(f"expected YYYY, YYYY-MM or YYYY-MM-DD, got {text!r}")
+
+
+def _darktable_time(day: date) -> int:
+    """images.datetime_taken is microseconds since 0001-01-01, in the
+    camera's local time - so no timezone conversion applies here."""
+    return (day - date(1, 1, 1)) // timedelta(microseconds=1)
 
 
 @dataclass(frozen=True)
@@ -43,34 +84,62 @@ def _connect(library_dir: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
-def images_in_folder(library_dir: Path, folder: Path,
-                      recursive: bool = False) -> list[ImageRecord]:
-    """All images darktable has imported from this exact folder (film roll),
-    or with `recursive` from every film roll at or below it.
+def find_images(library_dir: Path, folder: Path | None = None,
+                 recursive: bool = False,
+                 filters: ImageFilter = ImageFilter()) -> list[ImageRecord]:
+    """Images darktable has imported from this exact folder (film roll), with
+    `recursive` from every film roll at or below it, or without a folder from
+    the whole library - in each case narrowed by `filters`.
 
     Files physically present in `folder` but never imported into this
     library are not returned - the caller falls back to a direct render for
     those, since there is no image id and thus no mipmap cache entry.
+
+    A rating filter never matches rejected images, even though darktable
+    keeps their former star count. Images without a capture time never match
+    a date filter.
 
     The recursive match is a plain string prefix on `film_rolls.folder`, not
     LIKE: LIKE would treat `_`/`%` in folder names as wildcards and match
     ASCII case-insensitively. The trailing slash on the prefix keeps
     `/photos/2024` from also matching `/photos/2024-old`.
     """
-    folder = folder.resolve()
-    prefix = str(folder).rstrip("/") + "/"
+    conditions, params = [], {}
+    if folder is not None:
+        folder = folder.resolve()
+        conditions.append(
+            "(film_rolls.folder = :folder OR (:recursive AND "
+            "substr(film_rolls.folder, 1, length(:prefix)) = :prefix))")
+        params.update(folder=str(folder), recursive=recursive,
+                      prefix=str(folder).rstrip("/") + "/")
+    if filters.min_rating is not None or filters.max_rating is not None:
+        conditions.append(f"(images.flags & {_REJECTED_FLAG}) = 0")
+    for value, name, condition in (
+        (filters.min_rating, "min_rating",
+         f"(images.flags & {_RATING_MASK}) >= :min_rating"),
+        (filters.max_rating, "max_rating",
+         f"(images.flags & {_RATING_MASK}) <= :max_rating"),
+        (filters.taken_from and _darktable_time(filters.taken_from), "taken_from",
+         "images.datetime_taken >= :taken_from"),
+        (filters.taken_before and _darktable_time(filters.taken_before), "taken_before",
+         "images.datetime_taken > 0 AND images.datetime_taken < :taken_before"),
+    ):
+        if value is not None:
+            conditions.append(condition)
+            params[name] = value
+
+    where = " AND ".join(conditions) or "1"
     with closing(_connect(library_dir)) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT images.id, film_rolls.folder, images.filename, images.version,
                    images.write_timestamp, images.group_id
             FROM images
             JOIN film_rolls ON film_rolls.id = images.film_id
-            WHERE film_rolls.folder = :folder
-               OR (:recursive AND substr(film_rolls.folder, 1, length(:prefix)) = :prefix)
+            WHERE {where}
             ORDER BY film_rolls.folder, images.filename, images.version
             """,
-            {"folder": str(folder), "recursive": recursive, "prefix": prefix},
+            params,
         ).fetchall()
     return [
         ImageRecord(id=row[0], path=Path(row[1]) / row[2], version=row[3],
@@ -110,7 +179,7 @@ def image_for_file(library_dir: Path, file_path: Path) -> ImageRecord:
     has never imported it.
 
     If the file has duplicates/versions in darktable, this returns the base
-    version (0) - a specific duplicate can only be addressed via --folder,
+    version (0) - a specific duplicate can only be addressed via --folder or filters,
     since a bare file path can't disambiguate between them.
     """
     file_path = file_path.resolve()
