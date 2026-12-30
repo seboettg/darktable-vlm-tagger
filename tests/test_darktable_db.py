@@ -1,10 +1,15 @@
 import sqlite3
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import pytest
+
 from darktable_vlm_tagger.darktable_db import (
+    ImageFilter,
     ImageRecord,
+    find_images,
     image_for_id,
-    images_in_folder,
+    parse_date_period,
 )
 
 
@@ -62,7 +67,7 @@ def test_image_for_id_returns_none_for_unknown_id(tmp_path):
     assert image_for_id(library_dir, 999) is None
 
 
-def test_images_in_folder_populates_shared_group_id(tmp_path):
+def test_find_images_populates_shared_group_id(tmp_path):
     # darktable auto-groups a RAW+JPEG frame on import: both rows carry the
     # same group_id, which pairing.py keys off.
     db_path = tmp_path / "library.db"
@@ -78,7 +83,7 @@ def test_images_in_folder_populates_shared_group_id(tmp_path):
     conn.commit()
     conn.close()
 
-    records = images_in_folder(tmp_path, folder)
+    records = find_images(tmp_path, folder)
     assert {r.path.name: r.group_id for r in records} == {
         "shot.RAF": 10, "shot.JPG": 10,
     }
@@ -101,16 +106,16 @@ def _make_multi_roll_library(tmp_path, folders):
     return tmp_path
 
 
-def test_images_in_folder_is_not_recursive_by_default(tmp_path):
+def test_find_images_is_not_recursive_by_default(tmp_path):
     library_dir = _make_multi_roll_library(tmp_path, ["/photos", "/photos/2024"])
-    records = images_in_folder(library_dir, Path("/photos"))
+    records = find_images(library_dir, Path("/photos"))
     assert [r.path for r in records] == [Path("/photos/1.JPG")]
 
 
-def test_images_in_folder_recursive_includes_subfolder_rolls(tmp_path):
+def test_find_images_recursive_includes_subfolder_rolls(tmp_path):
     library_dir = _make_multi_roll_library(
         tmp_path, ["/photos", "/photos/2024", "/photos/2024/tuscany", "/other"])
-    records = images_in_folder(library_dir, Path("/photos"), recursive=True)
+    records = find_images(library_dir, Path("/photos"), recursive=True)
     # each record's path comes from its own film roll, not the root folder
     assert [r.path for r in records] == [
         Path("/photos/1.JPG"),
@@ -119,19 +124,90 @@ def test_images_in_folder_recursive_includes_subfolder_rolls(tmp_path):
     ]
 
 
-def test_images_in_folder_recursive_does_not_match_sibling_with_same_prefix(tmp_path):
+def test_find_images_recursive_does_not_match_sibling_with_same_prefix(tmp_path):
     library_dir = _make_multi_roll_library(
         tmp_path, ["/photos/2024", "/photos/2024-old", "/photos/2024/a"])
-    records = images_in_folder(library_dir, Path("/photos/2024"), recursive=True)
+    records = find_images(library_dir, Path("/photos/2024"), recursive=True)
     assert [r.path.parent for r in records] == [Path("/photos/2024"),
                                                  Path("/photos/2024/a")]
 
 
-def test_images_in_folder_recursive_treats_like_wildcards_literally(tmp_path):
+def test_find_images_recursive_treats_like_wildcards_literally(tmp_path):
     # `_` and `%` are LIKE wildcards, and LIKE is ASCII case-insensitive -
     # none of that may leak into the prefix match.
     library_dir = _make_multi_roll_library(
         tmp_path, ["/photos/2024_01/a", "/photos/2024x01/a", "/photos/2024_01X/a",
                    "/PHOTOS/2024_01/a"])
-    records = images_in_folder(library_dir, Path("/photos/2024_01"), recursive=True)
+    records = find_images(library_dir, Path("/photos/2024_01"), recursive=True)
     assert [r.path.parent for r in records] == [Path("/photos/2024_01/a")]
+
+
+def _taken(*args):
+    """darktable's datetime_taken: microseconds since 0001-01-01."""
+    return (datetime(*args) - datetime(1, 1, 1)) // timedelta(microseconds=1)
+
+
+def _make_filter_library(tmp_path):
+    conn = sqlite3.connect(tmp_path / "library.db")
+    conn.execute("CREATE TABLE film_rolls (id INTEGER PRIMARY KEY, folder TEXT)")
+    conn.execute("CREATE TABLE images (id INTEGER PRIMARY KEY, film_id INTEGER, "
+                  "filename TEXT, version INTEGER, write_timestamp INTEGER, "
+                  "group_id INTEGER, flags INTEGER, datetime_taken INTEGER)")
+    conn.execute("INSERT INTO film_rolls VALUES (1, '/a')")
+    conn.execute("INSERT INTO film_rolls VALUES (2, '/b')")
+    rows = [
+        # id, roll, flags, taken
+        (1, 1, 5, _taken(2026, 6, 30, 23, 59, 59)),
+        (2, 1, 5, _taken(2026, 7, 1)),
+        (3, 2, 4 | 64, _taken(2026, 7, 31, 23, 59, 59)),  # unrelated flag set
+        (4, 2, 5 | 8, _taken(2026, 8, 1)),  # rejected
+        (5, 2, 0, 0),  # unrated, no capture time
+        (6, 2, 0, None),
+    ]
+    for img_id, roll, flags, taken in rows:
+        conn.execute("INSERT INTO images VALUES (?, ?, ?, 0, 1000, ?, ?, ?)",
+                      (img_id, roll, f"{img_id}.JPG", img_id, flags, taken))
+    conn.commit()
+    conn.close()
+    return tmp_path
+
+
+def _ids(library_dir, folder=None, **criteria):
+    return [r.id for r in find_images(library_dir, folder,
+                                       filters=ImageFilter(**criteria))]
+
+
+def test_rating_filter_spans_film_rolls_and_skips_rejected(tmp_path):
+    library_dir = _make_filter_library(tmp_path)
+    assert _ids(library_dir, min_rating=5, max_rating=5) == [1, 2]
+    assert _ids(library_dir, min_rating=4) == [1, 2, 3]
+    assert _ids(library_dir, min_rating=0, max_rating=0) == [5, 6]
+
+
+@pytest.mark.parametrize("period, expected", [
+    ("2026", [1, 2, 3, 4]),
+    ("2026-07", [2, 3]),
+    ("2026-07-31", [3]),
+    ("2025", []),
+])
+def test_date_filter(tmp_path, period, expected):
+    library_dir = _make_filter_library(tmp_path)
+    start, end = parse_date_period(period)
+    assert _ids(library_dir, taken_from=start, taken_before=end) == expected
+
+
+def test_filters_combine_with_each_other_and_with_folder(tmp_path):
+    library_dir = _make_filter_library(tmp_path)
+    assert _ids(library_dir, Path("/b"), min_rating=4,
+                taken_from=date(2026, 7, 1), taken_before=date(2026, 8, 1)) == [3]
+
+
+def test_parse_date_period_handles_year_end():
+    assert parse_date_period("2026-12") == (date(2026, 12, 1), date(2027, 1, 1))
+    assert parse_date_period("2026-12-31") == (date(2026, 12, 31), date(2027, 1, 1))
+
+
+@pytest.mark.parametrize("text", ["juli", "2026-13", "2026-02-30", "26"])
+def test_parse_date_period_rejects_nonsense(text):
+    with pytest.raises(ValueError):
+        parse_date_period(text)

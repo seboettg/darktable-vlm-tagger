@@ -1,7 +1,7 @@
 """Group a RAW+JPEG shot of the same frame so it is tagged once, not twice.
 
 Only active when the CLI is run with ``--pair-raw-jpeg`` and only for
-``--folder`` mode. The rule is deliberately fixed and narrow - no inspection
+``--folder`` and filter runs. The rule is deliberately fixed and narrow - no inspection
 of develop history, no guessing. Two records are a pair *iff all* of:
 
 1. both have ``version == 0`` (virtual copies / duplicates are never paired);
